@@ -6,8 +6,8 @@
 Go building blocks for linters and bots that review GitLab merge requests.
 Standard library only, no GitLab SDK.
 
-A linter that runs in a merge request pipeline usually ends up writing the
-same glue: post its verdict as a note without flooding the MR, mark the MR
+A linter that runs in a merge request pipeline, or a bot that reviews merge
+requests, usually ends up writing the same glue: post its verdict as a note without flooding the MR, mark the MR
 with a label people can filter by, approve when the check passes and take the
 approval back when it does not, and survive GitLab answering 502 in the
 middle of all that. glkit is that glue, taken out of several internal linters
@@ -15,9 +15,13 @@ where it had been copied verbatim.
 
 ## Packages
 
-| Package | Status | What it does |
-|---|---|---|
-| [`mrci`](https://pkg.go.dev/github.com/gecube/glkit/mrci) | v0.1 | The merge request the CI pipeline runs for: one note kept up to date, one label of a scope, the bot's approval for the checked commit. |
+| Package | What it does |
+|---|---|
+| [`gitlab`](https://pkg.go.dev/github.com/gecube/glkit/gitlab) | The REST API v4 client: one transport with the retries the caller picks, a token read from a file on every request, and the endpoints reviewing tools use: merge requests, notes, approvals and approval rules, diff threads, commit statuses, labels, job artifacts, pipelines. |
+| [`mrci`](https://pkg.go.dev/github.com/gecube/glkit/mrci) | The merge request the CI pipeline runs for: one note kept up to date, one label of a scope, the bot's approval for the checked commit. |
+| [`approvals`](https://pkg.go.dev/github.com/gecube/glkit/approvals) | The approval rules of a merge request as a gate bot sees them: its CODEOWNERS section is the seal it gives last, every other rule must be met first. |
+| [`cigit`](https://pkg.go.dev/github.com/gecube/glkit/cigit) | The git side of a merge request pipeline: the base commit, a worktree of it, the changed files. |
+| [`mdnote`](https://pkg.go.dev/github.com/gecube/glkit/mdnote) | Markdown table rows and links to a file at a commit, for notes. |
 
 ## Install
 
@@ -161,19 +165,23 @@ so a fast job can still see an approval that is about to disappear.
 - `IsNotFound(err)` tells GitLab's 404. `All[T]` collects every page of a
   list. `Do` sends any other request through the same retries.
 
+### `gitlab` and its retries
+
+`gitlab.New(instanceURL, token)` retries a GET after one and two seconds and
+never retries a write: a retried note may land twice. `Client.Retry` changes
+that per client: the pauses, whether writes are retried too, and whether
+GitLab's `Retry-After` may replace a pause, up to a cap. `mrci` uses the
+transport with writes retried and `Retry-After` honoured, because it checks
+afterwards what a lost answer did.
+
+`gitlab.FileToken(path)` reads the token on every request: a mounted secret
+that appears after the start or is rotated takes effect without a restart.
+
+`Unapprove` treats an approval that is gone already (404, some versions 401)
+as withdrawn.
+
 ## Roadmap
 
-Planned, as more of the internal tools move here:
-
-- `gitlab`: the transport on its own, with `context.Context`, a token read
-  from a file on every request, approval rules, commit statuses and diffs;
-  `mrci` on top of it.
-- Discussions anchored to diff lines: create, reply, resolve, find the bot's
-  own threads.
-- Merge request CI context: the base commit of merged results and plain
-  pipelines, a worktree of it, the changed files.
-- Markdown for notes: escaping, neutralising `@user`, `!123` and `#45`
-  references, tables, links to a file at a commit.
 - A webhook receiver with constant-time `X-Gitlab-Token` check.
 - `gitlabtest`: a fake GitLab for tests.
 

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -415,8 +417,14 @@ func TestAllKeepsThePathsQuery(t *testing.T) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if want := []string{"sort=asc&per_page=100&page=1", "sort=asc&per_page=100&page=2"}; !slices.Equal(f.queries, want) {
+	if len(f.queries) != 2 {
 		t.Fatalf("queries %q", f.queries)
+	}
+	for i, raw := range f.queries {
+		q, err := url.ParseQuery(raw)
+		if err != nil || q.Get("sort") != "asc" || q.Get("per_page") != "100" || q.Get("page") != strconv.Itoa(i+1) {
+			t.Fatalf("query %d: %q", i+1, raw)
+		}
 	}
 }
 
@@ -923,5 +931,22 @@ func TestSetApprovalOutcomeWhenTheApprovalsCannotBeRead(t *testing.T) {
 	got, err := c.SetApprovalOutcome(true, headSHA)
 	if err == nil || got.Outcome != OutcomeFailed || got.Stands {
 		t.Fatalf("got %+v err %v", got, err)
+	}
+}
+
+func TestMarkerKey(t *testing.T) {
+	k := MarkerKey(regexp.MustCompile(`<!-- tool(?: key=([0-9a-f]{4}))? -->$`))
+	for body, want := range map[string]struct {
+		key string
+		ok  bool
+	}{
+		"verdict\n<!-- tool key=beef -->\n": {"beef", true},
+		"old note\n<!-- tool -->":           {"", true},
+		"<!-- tool key=beef --> and then":   {"", false},
+		"no marker":                         {"", false},
+	} {
+		if key, ok := k(body); key != want.key || ok != want.ok {
+			t.Errorf("%q: %q %v, want %q %v", body, key, ok, want.key, want.ok)
+		}
 	}
 }

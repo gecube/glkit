@@ -4,7 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
+
+	"github.com/gecube/glkit/gitlab"
 )
 
 // UserID is the token's user: the author of the notes and the approval.
@@ -22,14 +25,8 @@ func (c *Client) UserID() (int, error) {
 	return me.ID, nil
 }
 
-// MergeRequest is what the checks need of the merge request.
-type MergeRequest struct {
-	IID          int      `json:"iid"`
-	SHA          string   `json:"sha"`
-	State        string   `json:"state"`
-	TargetBranch string   `json:"target_branch"`
-	Labels       []string `json:"labels"`
-}
+// MergeRequest is the merge request, as GitLab tells it.
+type MergeRequest = gitlab.MergeRequest
 
 // MergeRequest reads the merge request.
 func (c *Client) MergeRequest() (MergeRequest, error) {
@@ -39,14 +36,7 @@ func (c *Client) MergeRequest() (MergeRequest, error) {
 }
 
 // Note is one MR note.
-type Note struct {
-	ID     int    `json:"id"`
-	Body   string `json:"body"`
-	System bool   `json:"system"`
-	Author struct {
-		ID int `json:"id"`
-	} `json:"author"`
-}
+type Note = gitlab.Note
 
 // OwnNotes are the notes the token's user wrote earlier that own says are the
 // tool's, oldest first: anybody can paste the marker, nobody else can author
@@ -287,4 +277,16 @@ func (c *Client) ApprovedByMe() (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// MarkerKey is the key function KeepNote takes for a tool whose notes end in
+// a marker: re matches the end of the note, its first group is the key.
+func MarkerKey(re *regexp.Regexp) func(body string) (string, bool) {
+	return func(body string) (string, bool) {
+		m := re.FindStringSubmatch(strings.TrimSpace(body))
+		if m == nil {
+			return "", false
+		}
+		return m[1], true
+	}
 }
