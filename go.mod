@@ -1,3 +1,3 @@
 module github.com/gecube/glkit
 
-go 1.23
+go 1.26

@@ -25,7 +25,7 @@ where it had been copied verbatim.
 go get github.com/gecube/glkit@latest
 ```
 
-Go 1.23 or newer.
+Go 1.26 or newer.
 
 ## Quick start
 

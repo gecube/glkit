@@ -41,10 +41,12 @@ type fakeGitLab struct {
 	notes      []Note
 	labels     []string
 	calls      []string
+	queries    []string
 	script     map[string][]reply
 	nextID     int
 	pageSize   int
-	headers    http.Header
+	// headers go with the answer being written, and only with it.
+	headers http.Header
 }
 
 func newFake(t *testing.T) (*fakeGitLab, *Client, *[]time.Duration) {
@@ -112,6 +114,8 @@ func (f *fakeGitLab) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	route := r.Method + " " + path
 	f.calls = append(f.calls, route)
+	f.queries = append(f.queries, r.URL.RawQuery)
+	f.headers = nil
 	if r.Header.Get("PRIVATE-TOKEN") != "s3cret" {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -135,7 +139,7 @@ func (f *fakeGitLab) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(status)
 	if body != nil {
-		json.NewEncoder(w).Encode(body)
+		_ = json.NewEncoder(w).Encode(body)
 	}
 }
 
@@ -144,7 +148,7 @@ func (r reply) write(w http.ResponseWriter) {
 		w.Header()[k] = v
 	}
 	w.WriteHeader(r.status)
-	fmt.Fprint(w, r.body)
+	_, _ = fmt.Fprint(w, r.body)
 }
 
 // natural does what the request asks and returns GitLab's answer to it.
@@ -204,8 +208,6 @@ func (f *fakeGitLab) page(r *http.Request) (int, any) {
 	hi := min(lo+f.pageSize, len(f.notes))
 	if hi < len(f.notes) {
 		f.headers = http.Header{"X-Next-Page": {strconv.Itoa(page + 1)}}
-	} else {
-		f.headers = nil
 	}
 	return 200, f.notes[lo:hi]
 }
@@ -251,8 +253,8 @@ func TestDoRetriesServerErrorsThenSucceeds(t *testing.T) {
 	}
 }
 
-// A client's own delays replace the package's: five retries doubling, as
-// policy-as-code asks for, or none at all.
+// A client's own delays replace the package's: five retries doubling, say,
+// or none at all.
 func TestDoUsesTheClientsRetryDelays(t *testing.T) {
 	f, c, slept := newFake(t)
 	c.RetryDelays = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second}
@@ -341,9 +343,17 @@ func TestDoHonoursRetryAfterUpToTheCap(t *testing.T) {
 	}
 }
 
+// deadURL is the address of a server that is gone: nothing listens there.
+func deadURL(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+	return srv.URL
+}
+
 func TestDoRetriesNetworkErrors(t *testing.T) {
 	_, c, slept := newFake(t)
-	c.API = "http://127.0.0.1:1" // nothing listens
+	c.API = deadURL(t)
 	_, err := c.Do(http.MethodGet, "/user", nil, nil)
 	var api *APIError
 	if !asAPI(err, &api) || api.Status != 0 || api.Attempts != 4 || len(*slept) != 3 {
@@ -358,9 +368,14 @@ func TestErrorsNeverCarryTheToken(t *testing.T) {
 	if err == nil || strings.Contains(err.Error(), "s3cret") || !strings.Contains(err.Error(), "***") {
 		t.Fatalf("error %v", err)
 	}
-	c.API = "http://127.0.0.1:1/s3cret"
+	c.API = deadURL(t) + "/s3cret"
 	if _, err = c.Do(http.MethodGet, "/user", nil, nil); err == nil || strings.Contains(err.Error(), "s3cret") {
 		t.Fatalf("network error %v", err)
+	}
+	// A URL the request cannot even be built from.
+	c.API = "http://bad host/s3cret"
+	if _, err = c.Do(http.MethodGet, "/user", nil, nil); err == nil || strings.Contains(err.Error(), "s3cret") {
+		t.Fatalf("request error %v", err)
 	}
 }
 
@@ -384,6 +399,100 @@ func TestAllFollowsPages(t *testing.T) {
 	}
 	if n := f.count("GET /notes"); n != 3 {
 		t.Fatalf("%d pages", n)
+	}
+}
+
+// A path with a query of its own keeps it on every page.
+func TestAllKeepsThePathsQuery(t *testing.T) {
+	f, c, _ := newFake(t)
+	f.pageSize = 2
+	for i := range 3 {
+		f.addNote(botID, false, fmt.Sprint("n", i))
+	}
+	got, err := All[Note](c, mrPrefix+"/notes?sort=asc")
+	if err != nil || len(got) != 3 {
+		t.Fatalf("%d notes, err %v", len(got), err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if want := []string{"sort=asc&per_page=100&page=1", "sort=asc&per_page=100&page=2"}; !slices.Equal(f.queries, want) {
+		t.Fatalf("queries %q", f.queries)
+	}
+}
+
+// A retried write sends its body again, whole.
+func TestDoResendsTheBodyOnRetry(t *testing.T) {
+	f, c, _ := newFake(t)
+	f.on("POST /notes", reply{status: 502})
+	if _, err := c.CreateNote("hello"); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.noteBodies(); !slices.Equal(got, []string{"hello"}) || f.count("POST /notes") != 2 {
+		t.Fatalf("notes %q calls %v", got, f.called())
+	}
+}
+
+// Retry-After may be a date: one in the past is no pause, one far ahead is
+// the cap.
+func TestDoHonoursRetryAfterAsADate(t *testing.T) {
+	f, c, slept := newFake(t)
+	past := time.Now().Add(-time.Hour).UTC().Format(http.TimeFormat)
+	ahead := time.Now().Add(time.Hour).UTC().Format(http.TimeFormat)
+	f.on("GET /user",
+		reply{status: 503, header: http.Header{"Retry-After": {past}}},
+		reply{status: 503, header: http.Header{"Retry-After": {ahead}}},
+	)
+	if _, err := c.Do(http.MethodGet, "/user", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if want := []time.Duration{0, MaxRetryAfter}; !slices.Equal(*slept, want) {
+		t.Fatalf("pauses %v, want %v", *slept, want)
+	}
+}
+
+// An answer that is not JSON will not be any better next time.
+func TestDoDoesNotRetryAnAnswerItCannotRead(t *testing.T) {
+	f, c, slept := newFake(t)
+	f.on("GET /user", reply{status: 200, body: "<html>"})
+	var me struct{ ID int }
+	_, err := c.Do(http.MethodGet, "/user", nil, &me)
+	if err == nil || !strings.Contains(err.Error(), "GET /user") || len(*slept) != 0 || f.count("GET /user") != 1 {
+		t.Fatalf("err %v pauses %v calls %v", err, *slept, f.called())
+	}
+}
+
+// An empty answer, as to a DELETE, leaves out alone.
+func TestDoTakesAnEmptyAnswer(t *testing.T) {
+	f, c, _ := newFake(t)
+	f.on("GET /user", reply{status: 204})
+	me := struct{ ID int }{ID: 1}
+	if _, err := c.Do(http.MethodGet, "/user", nil, &me); err != nil || me.ID != 1 {
+		t.Fatalf("id %d err %v", me.ID, err)
+	}
+}
+
+// GitLab's answer goes into the error cut to 300 characters, not bytes.
+func TestDoCutsTheDetail(t *testing.T) {
+	f, c, _ := newFake(t)
+	f.on("GET /user", reply{status: 400, body: strings.Repeat("é", 1000)})
+	_, err := c.Do(http.MethodGet, "/user", nil, nil)
+	var api *APIError
+	if !asAPI(err, &api) || api.Detail != strings.Repeat("é", 300) {
+		t.Fatalf("error %v", err)
+	}
+}
+
+// A request that runs out of time says so.
+func TestDoSaysATimeoutIsOne(t *testing.T) {
+	stop := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-stop }))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(stop) })
+	c := &Client{API: srv.URL, Token: "s3cret", Prog: "test", HTTP: &http.Client{Timeout: 50 * time.Millisecond}, RetryDelays: []time.Duration{}}
+	_, err := c.Do(http.MethodGet, "/user", nil, nil)
+	var api *APIError
+	if !asAPI(err, &api) || api.Status != 0 || !strings.HasPrefix(api.Detail, "timed out: ") {
+		t.Fatalf("error %v", err)
 	}
 }
 
@@ -600,8 +709,42 @@ func TestKeepNotePostsANewKeyAndDeletesTheOld(t *testing.T) {
 		t.Fatalf("notes %q", got)
 	}
 	calls := f.called()
-	if slices.Index(calls, "POST /notes") > slices.Index(calls, "DELETE /notes/1") {
-		t.Fatalf("the old note went before the new one came: %v", calls)
+	post := slices.Index(calls, "POST /notes")
+	for _, del := range []string{"DELETE /notes/1", "DELETE /notes/2"} {
+		if i := slices.Index(calls, del); i < 0 || i < post {
+			t.Fatalf("an old note went before the new one came: %v", calls)
+		}
+	}
+}
+
+// The verdict is the latest note's: that one is edited, older ones of other
+// verdicts go, and nobody is notified.
+func TestKeepNoteEditsTheLatestAndDeletesTheOlder(t *testing.T) {
+	f, c, _ := newFake(t)
+	f.addNote(botID, false, note("a", "one"))
+	f.addNote(botID, false, note("b", "two"))
+	if err := c.KeepNote(note("b", "two, reworded"), key); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.noteBodies(); !slices.Equal(got, []string{note("b", "two, reworded")}) {
+		t.Fatalf("notes %q", got)
+	}
+	if f.count("POST /notes") != 0 || f.count("PUT /notes/2") != 1 || f.count("DELETE /notes/1") != 1 {
+		t.Fatalf("calls %v", f.called())
+	}
+}
+
+// A failed edit deletes nothing.
+func TestKeepNoteKeepsTheOldWhenTheEditFails(t *testing.T) {
+	f, c, _ := newFake(t)
+	f.addNote(botID, false, note("a", "one"))
+	f.addNote(botID, false, note("b", "two"))
+	f.on("PUT /notes/2", reply{status: 403})
+	if err := c.KeepNote(note("b", "two, reworded"), key); err == nil {
+		t.Fatal("no error")
+	}
+	if got := f.noteBodies(); !slices.Equal(got, []string{note("a", "one"), note("b", "two")}) {
+		t.Fatalf("notes %q", got)
 	}
 }
 
@@ -665,6 +808,23 @@ func TestSetLabelWritesNothingWhenRight(t *testing.T) {
 	}
 }
 
+func TestSetLabelOnlyAdds(t *testing.T) {
+	f, c, _ := newFake(t)
+	f.labels = []string{"bug"}
+	if err := c.SetLabel("x::passed", []string{"x::passed", "x::blocked"}); err != nil || !slices.Equal(f.labels, []string{"bug", "x::passed"}) {
+		t.Fatalf("err %v labels %v", err, f.labels)
+	}
+}
+
+// The wanted label is there already, a sibling with it: only the sibling goes.
+func TestSetLabelOnlyRemoves(t *testing.T) {
+	f, c, _ := newFake(t)
+	f.labels = []string{"x::blocked", "x::passed"}
+	if err := c.SetLabel("x::passed", []string{"x::passed", "x::blocked"}); err != nil || !slices.Equal(f.labels, []string{"x::passed"}) {
+		t.Fatalf("err %v labels %v", err, f.labels)
+	}
+}
+
 func TestSetLabelClears(t *testing.T) {
 	f, c, _ := newFake(t)
 	f.labels = []string{"x::blocked", "bug"}
@@ -677,7 +837,7 @@ func TestSetLabelClears(t *testing.T) {
 
 func TestFromEnv(t *testing.T) {
 	// A merge request pipeline sets these itself: start from none.
-	for _, v := range []string{"CI_API_V4_URL", "CI_PROJECT_ID", "CI_MERGE_REQUEST_IID"} {
+	for _, v := range []string{"T_TOKEN", "CI_API_V4_URL", "CI_PROJECT_ID", "CI_MERGE_REQUEST_IID"} {
 		t.Setenv(v, "")
 	}
 	if _, err := FromEnv("tool", "T_TOKEN"); err == nil || !strings.Contains(err.Error(), "T_TOKEN is not set") {
