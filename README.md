@@ -145,6 +145,7 @@ says what it did:
 | `already` | an earlier attempt of the same request approved it and its answer was lost |
 | `removed` | the approval was withdrawn |
 | `nothing` | there was no approval to withdraw |
+| `stale` | the merge request's head is no longer `sha`: nothing was changed |
 | `failed` | see the error; `Stands` says where it was left |
 
 GitLab refuses an approval for a commit that is no longer the head, so a push
@@ -154,6 +155,14 @@ when commits are added" GitLab drops the previous head's approvals in a
 background job some seconds after the push
 ([gitlab-org/gitlab#373846](https://gitlab.com/gitlab-org/gitlab/-/issues/373846)),
 so a fast job can still see an approval that is about to disappear.
+
+Before it writes, `SetApproval` reads the merge request's head. A job that
+checked an older commit (an older pipeline that finished late, or a job
+retried by hand) changes nothing: it would otherwise take back the approval
+the newer commit got. `HeadMoved(sha)` is the same check, for a tool that
+wants to leave its note and label alone too. The check and the write are two
+requests, so two jobs of one merge request can still cross; a
+`resource_group` per merge request runs them one at a time.
 
 ### Requests and errors
 

@@ -47,13 +47,15 @@ type fakeGitLab struct {
 	script     map[string][]reply
 	nextID     int
 	pageSize   int
+	// head is the merge request's head commit, headSHA unless a test pushes.
+	head string
 	// headers go with the answer being written, and only with it.
 	headers http.Header
 }
 
 func newFake(t *testing.T) (*fakeGitLab, *Client, *[]time.Duration) {
 	t.Helper()
-	f := &fakeGitLab{t: t, approvedBy: map[int]bool{}, script: map[string][]reply{}, nextID: 1, pageSize: 100}
+	f := &fakeGitLab{t: t, approvedBy: map[int]bool{}, script: map[string][]reply{}, nextID: 1, pageSize: 100, head: headSHA}
 	srv := httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(srv.Close)
 	slept := &[]time.Duration{}
@@ -172,7 +174,7 @@ func (f *fakeGitLab) natural(r *http.Request, route string) (int, any) {
 		if f.approvedBy[botID] {
 			return 401, nil
 		}
-		if in["sha"] != headSHA {
+		if in["sha"] != f.head {
 			return 409, nil
 		}
 		f.approvedBy[botID] = true
@@ -194,7 +196,7 @@ func (f *fakeGitLab) natural(r *http.Request, route string) (int, any) {
 	case strings.HasPrefix(route, "PUT /notes/"), strings.HasPrefix(route, "DELETE /notes/"):
 		return f.noteByID(route, in)
 	case route == "GET /":
-		return 200, map[string]any{"iid": 3, "labels": f.labels}
+		return 200, map[string]any{"iid": 3, "labels": f.labels, "sha": f.head}
 	case route == "PUT /":
 		f.relabel(in)
 		return 200, map[string]any{"iid": 3}
@@ -527,7 +529,7 @@ func TestSetApprovalGivesItForTheHead(t *testing.T) {
 	if !got || err != nil || !f.approvedBy[botID] {
 		t.Fatalf("got %v err %v", got, err)
 	}
-	if want := []string{"GET /user", "GET /approvals", "POST /approve"}; !slices.Equal(f.called(), want) {
+	if want := []string{"GET /user", "GET /approvals", "GET /", "POST /approve"}; !slices.Equal(f.called(), want) {
 		t.Fatalf("calls %v", f.called())
 	}
 }
@@ -541,7 +543,7 @@ func TestSetApprovalRenewsOneItHolds(t *testing.T) {
 	if !got || err != nil || !f.approvedBy[botID] {
 		t.Fatalf("got %v err %v", got, err)
 	}
-	if want := []string{"GET /user", "GET /approvals", "POST /unapprove", "POST /approve"}; !slices.Equal(f.called(), want) {
+	if want := []string{"GET /user", "GET /approvals", "GET /", "POST /unapprove", "POST /approve"}; !slices.Equal(f.called(), want) {
 		t.Fatalf("calls %v", f.called())
 	}
 }
@@ -558,12 +560,83 @@ func TestSetApprovalWithoutHead(t *testing.T) {
 	}
 }
 
-// GitLab refuses an approval for a sha that is not the head any more.
+// The head moves between the check and the approve: GitLab refuses an
+// approval for a sha that is not the head any more.
 func TestSetApprovalForAStaleHeadFails(t *testing.T) {
 	f, c, _ := newFake(t)
+	f.on("GET /", reply{status: 200, body: `{"iid": 3, "sha": "old"}`})
 	got, err := c.SetApproval(true, "old")
 	if got || err == nil || !strings.Contains(err.Error(), "HTTP 409") || f.approvedBy[botID] {
 		t.Fatalf("got %v err %v", got, err)
+	}
+}
+
+// A job of an older commit that finishes after the newer one approved leaves
+// the newer approval alone: no withdraw, no approve for the old sha.
+func TestSetApprovalLateJobKeepsTheNewerApproval(t *testing.T) {
+	f, c, _ := newFake(t)
+	f.approvedBy[botID] = true
+	a, err := c.SetApprovalOutcome(true, "old")
+	if err != nil || a != (Approval{Stands: true, Outcome: OutcomeStale}) || !f.approvedBy[botID] {
+		t.Fatalf("got %+v err %v", a, err)
+	}
+	if want := []string{"GET /user", "GET /approvals", "GET /"}; !slices.Equal(f.called(), want) {
+		t.Fatalf("calls %v", f.called())
+	}
+}
+
+// A late job whose commit failed does not take back the approval the newer
+// commit got.
+func TestSetApprovalLateJobDoesNotWithdraw(t *testing.T) {
+	f, c, _ := newFake(t)
+	f.approvedBy[botID] = true
+	a, err := c.SetApprovalOutcome(false, "old")
+	if err != nil || a != (Approval{Stands: true, Outcome: OutcomeStale}) || !f.approvedBy[botID] {
+		t.Fatalf("got %+v err %v", a, err)
+	}
+	if f.count("POST /unapprove") != 0 {
+		t.Fatalf("calls %v", f.called())
+	}
+}
+
+// A late job with nothing to withdraw does not even read the head.
+func TestSetApprovalLateJobNothingToWithdraw(t *testing.T) {
+	f, c, _ := newFake(t)
+	a, err := c.SetApprovalOutcome(false, "old")
+	if err != nil || a.Outcome != OutcomeNothing || f.count("GET /") != 0 {
+		t.Fatalf("got %+v err %v calls %v", a, err, f.called())
+	}
+}
+
+// When the head cannot be read the job goes on as before; GitLab still
+// refuses an approval for a stale sha.
+func TestSetApprovalHeadUnreadable(t *testing.T) {
+	f, c, _ := newFake(t)
+	f.on("GET /", reply{status: 403, body: "nope"})
+	got, err := c.SetApproval(true, headSHA)
+	if !got || err != nil || !f.approvedBy[botID] {
+		t.Fatalf("got %v err %v", got, err)
+	}
+}
+
+func TestHeadMoved(t *testing.T) {
+	f, c, _ := newFake(t)
+	for _, tc := range []struct {
+		sha  string
+		want bool
+	}{{headSHA, false}, {"old", true}, {"", false}} {
+		got, err := c.HeadMoved(tc.sha)
+		if err != nil || got != tc.want {
+			t.Fatalf("HeadMoved(%q) = %v, %v", tc.sha, got, err)
+		}
+	}
+	if f.count("GET /") != 2 {
+		t.Fatalf("calls %v", f.called())
+	}
+	// A merge request GitLab reports without a head is not taken as moved.
+	f.head = ""
+	if got, err := c.HeadMoved("old"); got || err != nil {
+		t.Fatalf("no head: %v, %v", got, err)
 	}
 }
 
@@ -613,7 +686,7 @@ func TestSetApprovalWithdraws(t *testing.T) {
 	if got || err != nil || f.approvedBy[botID] {
 		t.Fatalf("got %v err %v", got, err)
 	}
-	if want := []string{"GET /user", "GET /approvals", "POST /unapprove"}; !slices.Equal(f.called(), want) {
+	if want := []string{"GET /user", "GET /approvals", "GET /", "POST /unapprove"}; !slices.Equal(f.called(), want) {
 		t.Fatalf("calls %v", f.called())
 	}
 }

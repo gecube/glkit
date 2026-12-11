@@ -539,13 +539,13 @@ func TestMrciInAPipeline(t *testing.T) {
 		t.Errorf("a lost answer: %s after %d approvals", o, w.gl.Count("POST", "/approve"))
 	}
 
-	// A push during the job: the approvals go, and the approval of the
-	// checked head is refused.
+	// A push during the job: the approvals go, and the job that checked the
+	// previous head leaves the merge request alone.
 	w.gl.Push(P, w.iid, "aaa2")
 	if by := w.gl.ApprovedBy(P, w.iid); len(by) != 0 {
 		t.Errorf("approvals after a push: %v", by)
 	}
-	if a, err := c.SetApprovalOutcome(true, head); a.Stands || status(err) != 409 {
+	if a, err := c.SetApprovalOutcome(true, head); a != (mrci.Approval{Outcome: mrci.OutcomeStale}) || err != nil || w.gl.Count("POST", "/approve") != 3 {
 		t.Errorf("a push during the job: %+v, %v", a, err)
 	}
 

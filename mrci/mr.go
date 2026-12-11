@@ -166,6 +166,9 @@ const (
 	OutcomeNothing Outcome = "nothing"
 	// OutcomeFailed: it did not work; see the error and Stands.
 	OutcomeFailed Outcome = "failed"
+	// OutcomeStale: the merge request's head is no longer sha, so the job
+	// checked an older commit; the approval was left as it was.
+	OutcomeStale Outcome = "stale"
 )
 
 // Approval is the result of SetApprovalOutcome.
@@ -185,10 +188,29 @@ func (c *Client) SetApproval(want bool, sha string) (bool, error) {
 // SetApprovalOutcome is SetApproval telling what it did. GitLab refuses an
 // approval for a sha that is no longer the head, so a push during the job
 // cannot ride on it.
+//
+// A job that checked an older commit changes nothing: the merge request's
+// head is read before the write, and when it is not sha any more the outcome
+// is OutcomeStale. Without that, a job of an older pipeline that finishes
+// late (one that is not cancelled, or one retried by hand) withdraws the
+// approval the newer job gave, or withdraws it and fails to give it again
+// for the old sha (409). If the head cannot be read, the job goes on as if
+// it had not moved.
 func (c *Client) SetApprovalOutcome(want bool, sha string) (Approval, error) {
 	has, err := c.ApprovedByMe()
 	if err != nil {
 		return Approval{Outcome: OutcomeFailed}, err
+	}
+	if !want && !has {
+		return Approval{Outcome: OutcomeNothing}, nil
+	}
+	moved, err := c.HeadMoved(sha)
+	if err != nil {
+		c.logf("approval: reading the merge request head: %v (going on)", err)
+	}
+	if moved {
+		c.logf("approval: the merge request head is no longer %s, left as it is", sha)
+		return Approval{Stands: has, Outcome: OutcomeStale}, nil
 	}
 	switch {
 	case want:
@@ -253,6 +275,20 @@ func (c *Client) withdraw() (bool, error) {
 	}
 	still, aerr := c.ApprovedByMe()
 	return aerr == nil && !still, err
+}
+
+// HeadMoved says whether the merge request's head is a commit other than sha,
+// that is, whether a job that checked sha is late. An empty sha, or a head
+// GitLab does not report, is not taken as moved.
+func (c *Client) HeadMoved(sha string) (bool, error) {
+	if sha == "" {
+		return false, nil
+	}
+	mr, err := c.MergeRequest()
+	if err != nil {
+		return false, err
+	}
+	return mr.SHA != "" && mr.SHA != sha, nil
 }
 
 // ApprovedByMe says whether the token's user approved the MR.
