@@ -509,6 +509,10 @@ func TestConflicts(t *testing.T) {
 		{`{"has_conflicts": true, "detailed_merge_status": "preparing"}`, false},
 		// Another check fails first (GitLab names one), the conflict stands.
 		{`{"has_conflicts": true, "detailed_merge_status": "not_approved"}`, true},
+		// The list of merge requests, after the target branch moved on
+		// (merge_status cannot_be_merged_recheck): has_conflicts false, the
+		// status still conflict.
+		{`{"has_conflicts": false, "detailed_merge_status": "conflict", "merge_status": "cannot_be_merged_recheck"}`, true},
 	}
 	for _, tt := range tests {
 		var mr MergeRequest

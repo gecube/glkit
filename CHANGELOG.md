@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.4.1 (2026-12-12)
+
+- **`gitlab`**: `MergeRequest.Conflicts` counts `detailed_merge_status`
+  `conflict` even when `has_conflicts` is false. The list of open merge
+  requests shows a merge request so after its target branch moved on
+  (`merge_status` `cannot_be_merged_recheck`), until a GET of that merge
+  request makes GitLab check it again. Before, a tool that went through the
+  list took such a merge request for a mergeable one (atlantis-planner kept
+  asking Atlantis for a plan that failed on the conflict).
+
 ## v0.4.0 (2026-12-11)
 
 A job that checked an older commit no longer touches the approval.

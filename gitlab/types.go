@@ -47,11 +47,17 @@ type MergeRequest struct {
 
 // Conflicts: GitLab checked the head commit and found that it conflicts with
 // the target branch. While GitLab is still checking (after a push),
-// has_conflicts may be the previous commit's, and does not count.
+// has_conflicts may be the previous commit's, and does not count. A
+// detailed_merge_status of conflict counts even with has_conflicts false: the
+// list of merge requests shows a merge request whose target branch moved on
+// (merge_status cannot_be_merged_recheck) so until GitLab checks it again,
+// and only a GET of that one merge request makes it check.
 func (mr MergeRequest) Conflicts() bool {
 	switch mr.DetailedMergeStatus {
 	case "unchecked", "checking", "preparing":
 		return false
+	case "conflict":
+		return true
 	}
 	return mr.HasConflicts
 }
